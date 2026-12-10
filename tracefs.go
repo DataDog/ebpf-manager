@@ -77,11 +77,17 @@ func (m *Manager) getUIDSet() []string {
 
 func (m *Manager) getTracefsRegex() (*regexp.Regexp, error) {
 	uidSet := m.getUIDSet()
-	escapedUIDs := make([]string, len(uidSet))
-	for i, uid := range uidSet {
-		escapedUIDs[i] = regexp.QuoteMeta(uid)
+	// without UIDs, any event name ending in _<pid> is considered to be owned by a manager
+	stringPattern := `(p|r)[0-9]*:(kprobes|uprobes)\/(.*()*_([0-9]*)) .*`
+	if len(uidSet) > 0 {
+		escapedUIDs := make([]string, len(uidSet))
+		for i, uid := range uidSet {
+			// generateEventName sanitizes the UID, so it must be matched in its sanitized form
+			escapedUIDs[i] = regexp.QuoteMeta(safeEventRegexp.ReplaceAllString(uid, "_"))
+		}
+		// the empty alternative matches the probes of this manager that have no UID (`<func>__<pid>`)
+		stringPattern = fmt.Sprintf(`(p|r)[0-9]*:(kprobes|uprobes)\/(.*_(%s|)_([0-9]+)) .*`, strings.Join(escapedUIDs, "|"))
 	}
-	stringPattern := fmt.Sprintf(`(p|r)[0-9]*:(kprobes|uprobes)\/(.*(%s)*_([0-9]*)) .*`, strings.Join(escapedUIDs, "|"))
 	re, err := regexp.Compile(stringPattern)
 	if err != nil {
 		return nil, fmt.Errorf("event name pattern (%q) generation failed: %w", stringPattern, err)
@@ -113,29 +119,39 @@ func (m *Manager) cleanupTraceFS() error {
 			cleanUpErrors = errors.Join(cleanUpErrors, fmt.Errorf("read %s: %w", eventFile, err))
 			continue
 		}
+		cleanUpErrors = errors.Join(cleanUpErrors, cleanupStaleEvents(pattern, eventFile, string(events), pidMask, unregisterTraceFSEvent))
+	}
+	return cleanUpErrors
+}
 
-		for _, match := range pattern.FindAllStringSubmatch(string(events), -1) {
-			// our probes names should match the pattern provided and have the 5 capture groups + 1 full string
-			if len(match) < 6 {
-				continue
-			}
+// cleanupStaleEvents - Removes the events matching pattern whose PID is not running anymore
+func cleanupStaleEvents(pattern *regexp.Regexp, eventFile string, events string, pidMask map[int]bool, unregister func(eventsFile string, name string) error) error {
+	var cleanUpErrors error
+	for _, match := range pattern.FindAllStringSubmatch(events, -1) {
+		// our probes names should match the pattern provided and have the 5 capture groups + 1 full string
+		if len(match) < 6 {
+			continue
+		}
 
-			// the last capture group is the PID, check if the provided PID still exists
-			pid, err := strconv.Atoi(match[5])
-			if err != nil {
-				continue
-			}
-			procRunning, ok := pidMask[pid]
-			if !ok {
-				// this short sleep is used to avoid a CPU spike (5s ~ 60k * 80 microseconds)
-				time.Sleep(80 * time.Microsecond)
-				procRunning = internal.ProcessExists(pid)
-				pidMask[pid] = procRunning
-			}
-			if procRunning {
-				continue
-			}
-			cleanUpErrors = errors.Join(cleanUpErrors, unregisterTraceFSEvent(eventFile, match[3]))
+		// the last capture group is the PID, check if the provided PID still exists
+		pid, err := strconv.Atoi(match[5])
+		if err != nil {
+			continue
+		}
+		procRunning, ok := pidMask[pid]
+		if !ok {
+			// this short sleep is used to avoid a CPU spike (5s ~ 60k * 80 microseconds)
+			time.Sleep(80 * time.Microsecond)
+			procRunning = internal.ProcessExists(pid)
+			pidMask[pid] = procRunning
+		}
+		if procRunning {
+			continue
+		}
+		// EBUSY means the event is still in use, so its owner is alive, only not visible from this PID namespace
+		// (for example another agent running in a parent PID namespace).
+		if err := unregister(eventFile, match[3]); err != nil && !errors.Is(err, syscall.EBUSY) {
+			cleanUpErrors = errors.Join(cleanUpErrors, err)
 		}
 	}
 	return cleanUpErrors

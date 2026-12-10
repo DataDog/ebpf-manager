@@ -87,6 +87,11 @@ func TestManager_getTracefsRegex(t *testing.T) {
 		expectedRegex string
 	}{
 		{
+			name:          "no UID",
+			Probes:        []*Probe{{}},
+			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*()*_([0-9]*)) .*",
+		},
+		{
 			name: "sanity",
 			Probes: []*Probe{
 				{
@@ -100,7 +105,7 @@ func TestManager_getTracefsRegex(t *testing.T) {
 					},
 				},
 			},
-			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*(HTTP|tcp)*_([0-9]*)) .*",
+			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*_(HTTP|tcp|)_([0-9]+)) .*",
 		},
 		{
 			name: "duplications",
@@ -116,7 +121,7 @@ func TestManager_getTracefsRegex(t *testing.T) {
 					},
 				},
 			},
-			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*(HTTP)*_([0-9]*)) .*",
+			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*_(HTTP|)_([0-9]+)) .*",
 		},
 		{
 			name: "special character",
@@ -132,7 +137,7 @@ func TestManager_getTracefsRegex(t *testing.T) {
 					},
 				},
 			},
-			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*(\\+\\+\\+\\+\\+|\\+3\\.\\*\\.\\*)*_([0-9]*)) .*",
+			expectedRegex: "(p|r)[0-9]*:(kprobes|uprobes)\\/(.*_(_____|_3____|)_([0-9]+)) .*",
 		},
 	}
 	for _, tt := range tests {
