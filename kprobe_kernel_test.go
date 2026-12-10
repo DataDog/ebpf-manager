@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -179,4 +180,31 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 			}
 		})
 	}
+	t.Run("symfile", func(t *testing.T) {
+		tempSymFile := filepath.Join(t.TempDir(), "kallsyms")
+		for _, entry := range []struct {
+			desc    string
+			uid     string
+			symFile string
+			want    string
+		}{
+			{desc: "Options.SymFile set", uid: "ebpfmgrtestsymfile", symFile: tempSymFile, want: tempSymFile},
+			{desc: "Options.SymFile unset", uid: "ebpfmgrtestdefaultsymfile", want: defaultSymFile},
+		} {
+			t.Run(entry.desc, func(t *testing.T) {
+				m := newKprobeTestManager(t, symbol)
+				m.options.SymFile = entry.symFile
+				p := &Probe{ProbeIdentificationPair: ProbeIdentificationPair{UID: entry.uid, EBPFFuncName: kprobeTestFunc}, HookFuncName: symbol}
+				if err := m.AddHook("", p); err != nil {
+					t.Fatal(err)
+				}
+				if p.symFile != entry.want {
+					t.Errorf("probe symFile %q, want %q", p.symFile, entry.want)
+				}
+				if err := m.DetachHook(p.ProbeIdentificationPair); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
 }

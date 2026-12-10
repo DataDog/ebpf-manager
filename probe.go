@@ -55,6 +55,8 @@ type Probe struct {
 	progLink                io.Closer
 	bypassIndex             uint32
 	bypassMap               *Map
+	// symFile is the kernel symbol file read by the kprobe module retry: Options.SymFile, else defaultSymFile
+	symFile string
 
 	// lastError - stores the last error that the probe encountered, it is used to surface a more useful error message
 	// when one of the validators (see Options.ActivatedProbes) fails.
@@ -339,6 +341,11 @@ func (p *Probe) Program() *ebpf.Program {
 func (p *Probe) internalInit(manager *Manager) error {
 	if p.state >= initialized {
 		return nil
+	}
+
+	p.symFile = manager.options.SymFile
+	if p.symFile == "" {
+		p.symFile = defaultSymFile
 	}
 
 	p.netlinkSocketCache = manager.netlinkSocketCache
