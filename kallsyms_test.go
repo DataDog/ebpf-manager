@@ -84,6 +84,19 @@ func TestFindUniqueModuleSymbol(t *testing.T) {
 			wantOK:     true,
 		},
 		{
+			desc:   "non-bracketed fourth field",
+			reader: strings.NewReader("ffff800001234560 t __nf_conntrack_hash_insert annotation\n"),
+		},
+		{
+			desc:   "empty module brackets",
+			reader: strings.NewReader("ffff800001234560 t __nf_conntrack_hash_insert\t[]\n"),
+		},
+		{
+			desc: "non-bracketed fourth field and module duplicate",
+			reader: strings.NewReader("ffff800001234560 t __nf_conntrack_hash_insert annotation\n" +
+				"ffff800002345670 t __nf_conntrack_hash_insert\t[nf_conntrack]\n"),
+		},
+		{
 			desc:    "reader error",
 			reader:  iotest.ErrReader(errRead),
 			wantErr: errRead,

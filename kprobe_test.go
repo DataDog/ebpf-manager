@@ -356,42 +356,51 @@ func checkCalls(t *testing.T, got, want []string) {
 }
 
 func TestKprobeModuleRetryFailedRetry(t *testing.T) {
-	for _, kind := range []retryTestProbeKind{retryTestDefaultKprobe, retryTestKprobeEvents} {
-		t.Run(kind.String(), func(t *testing.T) {
-			f := stubKprobeSeams(t)
-			f.retryOn54()
-			f.openPMU = func(name string) (*fd, error) {
-				if name == retryTestQualified {
-					return nil, pmuSymbolNotFoundErr(name)
+	for _, retryErrno := range []unix.Errno{unix.ENOENT, unix.EINVAL} {
+		for _, kind := range []retryTestProbeKind{retryTestDefaultKprobe, retryTestKprobeEvents} {
+			t.Run(retryErrno.Error()+"/"+kind.String(), func(t *testing.T) {
+				f := stubKprobeSeams(t)
+				f.retryOn54()
+				firstAttemptSentinel := fmt.Errorf("first attempt sentinel: %w", unix.EADDRNOTAVAIL)
+				retrySentinel := fmt.Errorf("retry sentinel: %w", retryErrno)
+				f.openPMU = func(name string) (*fd, error) {
+					if name == retryTestQualified {
+						return nil, retrySentinel
+					}
+					return nil, firstAttemptSentinel
 				}
-				return nil, pmuAddrNotAvailErr()
-			}
-			f.registerTraceFS = func(args traceFsEventArgs) (int, string, error) {
-				if args.Target != "" {
-					return -1, "", tracefsErr(unix.ENOENT)
+				f.registerTraceFS = func(args traceFsEventArgs) (int, string, error) {
+					if args.Target != "" {
+						return -1, "", retrySentinel
+					}
+					return -1, "", firstAttemptSentinel
 				}
-				return -1, "", tracefsErr(unix.EADDRNOTAVAIL)
-			}
-			p := newRetryTestProbe(kind, retryTestSymbol)
+				p := newRetryTestProbe(kind, retryTestSymbol)
 
-			tl, err := p.openKprobeLink()
-			closeTestLink(t, tl)
-			if err == nil {
-				t.Fatal("openKprobeLink succeeded")
-			}
-			if !errors.Is(err, unix.EADDRNOTAVAIL) {
-				t.Errorf("errors.Is(%v, EADDRNOTAVAIL) is false", err)
-			}
-			if isHookUnavailable(err) {
-				t.Errorf("isHookUnavailable(%v) is true", err)
-			}
-			if wrapped := fmt.Errorf("couldn't start probe %s: %w", p.ProbeIdentificationPair, err); isHookUnavailable(wrapped) {
-				t.Errorf("isHookUnavailable(%v) is true", wrapped)
-			}
-			if !strings.Contains(err.Error(), "retry as nf_conntrack:") {
-				t.Errorf("error %q doesn't contain %q", err, "retry as nf_conntrack:")
-			}
-		})
+				tl, err := p.openKprobeLink()
+				closeTestLink(t, tl)
+				if err == nil {
+					t.Fatal("openKprobeLink succeeded")
+				}
+				if !errors.Is(err, firstAttemptSentinel) {
+					t.Errorf("errors.Is(%v, first attempt sentinel) is false", err)
+				}
+				if errors.Is(err, retrySentinel) {
+					t.Errorf("errors.Is(%v, retry sentinel) is true", err)
+				}
+				if isHookUnavailable(err) {
+					t.Errorf("isHookUnavailable(%v) is true", err)
+				}
+				if wrapped := fmt.Errorf("couldn't start probe %s: %w", p.ProbeIdentificationPair, err); isHookUnavailable(wrapped) {
+					t.Errorf("isHookUnavailable(%v) is true", wrapped)
+				}
+				for _, want := range []string{retrySentinel.Error(), "retry as " + retryTestQualified} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q doesn't contain %q", err, want)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -444,8 +453,11 @@ func TestKprobeModuleRetryCallOrder(t *testing.T) {
 				}
 				return nil, pmuAddrNotAvailErr()
 			}
+			// successArgs are the arguments of the successful register call, the tracefs retry of a default kprobe
+			var successArgs traceFsEventArgs
 			f.registerTraceFS = func(args traceFsEventArgs) (int, string, error) {
 				if args.Target == retryTestQualified && entry.retrySucceeds && pmuFirst {
+					successArgs = args
 					return retryTestProbeID, retryTestEventName, nil
 				}
 				return -1, "", tracefsErr(unix.EADDRNOTAVAIL)
@@ -471,6 +483,12 @@ func TestKprobeModuleRetryCallOrder(t *testing.T) {
 			wantEventName := ""
 			if pmuFirst {
 				wantEventName = retryTestEventName
+				if successArgs.Target != retryTestQualified || successArgs.Symbol != retryTestSymbol {
+					t.Errorf("register got Target %q and Symbol %q, want %q and %q", successArgs.Target, successArgs.Symbol, retryTestQualified, retryTestSymbol)
+				}
+				if successArgs.Type != kprobe || successArgs.UID != retryTestUID || successArgs.AttachingPID != p.attachPID {
+					t.Errorf("register got %+v, want the probe's type, UID and attach PID", successArgs)
+				}
 			}
 			if tl.EventName != wantEventName {
 				t.Errorf("link event name %q, want %q", tl.EventName, wantEventName)
@@ -513,38 +531,6 @@ func TestKprobeModuleRetryHookPointNotExist(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestKprobeModuleRetryTraceFSTarget(t *testing.T) {
-	f := stubKprobeSeams(t)
-	f.retryOn54()
-	f.openPMU = func(string) (*fd, error) { return nil, pmuAddrNotAvailErr() }
-	var retryArgs []traceFsEventArgs
-	f.registerTraceFS = func(args traceFsEventArgs) (int, string, error) {
-		if args.Target != "" {
-			retryArgs = append(retryArgs, args)
-			return retryTestProbeID, retryTestEventName, nil
-		}
-		return -1, "", tracefsErr(unix.EADDRNOTAVAIL)
-	}
-	f.openTracingEvent = func(int) (*fd, error) { return newTestFD(t), nil }
-	p := newRetryTestProbe(retryTestDefaultKprobe, retryTestSymbol)
-
-	tl, err := p.openKprobeLink()
-	closeTestLink(t, tl)
-	if err != nil {
-		t.Fatalf("openKprobeLink: %v", err)
-	}
-	if len(retryArgs) != 1 {
-		t.Fatalf("got %d register calls with a target, want 1", len(retryArgs))
-	}
-	args := retryArgs[0]
-	if args.Target != retryTestQualified || args.Symbol != retryTestSymbol {
-		t.Errorf("register got Target %q and Symbol %q, want %q and %q", args.Target, args.Symbol, retryTestQualified, retryTestSymbol)
-	}
-	if args.Type != kprobe || args.UID != retryTestUID || args.AttachingPID != p.attachPID {
-		t.Errorf("register got %+v, want the probe's type, UID and attach PID", args)
 	}
 }
 

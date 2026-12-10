@@ -24,8 +24,9 @@ func findUniqueModuleSymbol(r io.Reader, name string) (module string, ok bool, e
 		if count >= 2 {
 			return "", false, nil
 		}
-		if len(fields) >= 4 {
-			module = strings.TrimSuffix(strings.TrimPrefix(fields[3], "["), "]")
+		// a module symbol has a [module] fourth field
+		if len(fields) >= 4 && len(fields[3]) > 2 && strings.HasPrefix(fields[3], "[") && strings.HasSuffix(fields[3], "]") {
+			module = fields[3][1 : len(fields[3])-1]
 		}
 	}
 	if err := scanner.Err(); err != nil {

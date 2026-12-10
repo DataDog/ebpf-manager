@@ -101,8 +101,8 @@ func (p *Probe) attachKprobeTarget(target string, retry bool) (*tracefsLink, err
 	var startErr, fallbackErr error
 	var tl *tracefsLink
 	if tl, startErr = startFunc(); startErr != nil {
-		// do not fallback on tracefs events if PMU attach method is supported
-		// and we got an actual error from it
+		// on an actual PMU error, fall back to tracefs events only on the module retry: some 5.4 kernels
+		// (5.4.285-5.4.287) accept module:symbol through tracefs but reject it through the PMU
 		if pmuFirst && !retry && !errors.Is(startErr, ErrNotSupported) {
 			return nil, startErr
 		}

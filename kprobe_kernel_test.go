@@ -3,6 +3,8 @@ package manager
 import (
 	"bufio"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -106,7 +108,14 @@ func newKprobeTestManager(t *testing.T, symbol string) *Manager {
 	return m
 }
 
-// kprobeEventsWithUID returns the kprobe_events lines that contain uid
+// kprobeTestUIDSuffix returns 4 random lowercase hex characters, for the probe UIDs of a test run not to match the
+// kprobe_events lines left by an aborted earlier run
+func kprobeTestUIDSuffix() string {
+	return fmt.Sprintf("%04x", rand.IntN(0x10000))
+}
+
+// kprobeEventsWithUID returns the kprobe_events lines whose event name, the group/name token after "p:" or "rN:",
+// contains _uid_
 func kprobeEventsWithUID(t *testing.T, uid string) []string {
 	t.Helper()
 	content, err := tracefs.ReadFile(kprobe.eventsFilename())
@@ -115,7 +124,11 @@ func kprobeEventsWithUID(t *testing.T, uid string) []string {
 	}
 	var lines []string
 	for _, line := range strings.Split(string(content), "\n") {
-		if strings.Contains(line, uid) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if _, eventName, ok := strings.Cut(fields[0], ":"); ok && strings.Contains(eventName, "_"+uid+"_") {
 			lines = append(lines, line)
 		}
 	}
@@ -126,19 +139,24 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 	requireKprobes(t)
 	symbol := builtinKprobeSymbol(t)
 	t.Logf("hook point: %s", symbol)
+	uidSuffix := kprobeTestUIDSuffix()
 
 	tests := []struct {
 		name string
 		uid  string
+		// symFile is the manager Options.SymFile, which AddHook must set as the probe symFile, or defaultSymFile if
+		// empty
+		symFile string
 		// wantEventPrefix is the prefix of the kprobe_events line while the probe is attached, empty if the probe
 		// must attach through the PMU, with no kprobe_events line
 		wantEventPrefix string
 		probe           *Probe
 	}{
 		{
-			name:  "default PMU kprobe",
-			uid:   "ebpfmgrtestpmu",
-			probe: &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}},
+			name:    "default PMU kprobe",
+			uid:     "ebpfmgrtestpmu",
+			symFile: filepath.Join(t.TempDir(), "kallsyms"),
+			probe:   &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}},
 		},
 		{
 			name:            "kretprobe with KProbeMaxActive",
@@ -156,8 +174,10 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m := newKprobeTestManager(t, symbol)
+			m.options.SymFile = tt.symFile
+			uid := tt.uid + uidSuffix
 			p := tt.probe
-			p.UID = tt.uid
+			p.UID = uid
 			p.HookFuncName = symbol
 			if err := m.AddHook("", p); err != nil {
 				t.Fatal(err)
@@ -166,8 +186,15 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 			if !p.IsRunning() {
 				t.Fatalf("probe %s isn't running: %v", p.ProbeIdentificationPair, p.GetLastError())
 			}
+			wantSymFile := tt.symFile
+			if wantSymFile == "" {
+				wantSymFile = defaultSymFile
+			}
+			if p.symFile != wantSymFile {
+				t.Errorf("probe symFile %q, want %q", p.symFile, wantSymFile)
+			}
 
-			lines := kprobeEventsWithUID(t, tt.uid)
+			lines := kprobeEventsWithUID(t, uid)
 			switch {
 			case tt.wantEventPrefix == "" && len(lines) != 0:
 				t.Errorf("a PMU kprobe shouldn't have kprobe_events lines, got %q", lines)
@@ -178,38 +205,11 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 			if err := m.DetachHook(p.ProbeIdentificationPair); err != nil {
 				t.Fatal(err)
 			}
-			if lines = kprobeEventsWithUID(t, tt.uid); len(lines) != 0 {
+			if lines = kprobeEventsWithUID(t, uid); len(lines) != 0 {
 				t.Errorf("kprobe_events lines left after DetachHook: %q", lines)
 			}
 		})
 	}
-	t.Run("symfile", func(t *testing.T) {
-		tempSymFile := filepath.Join(t.TempDir(), "kallsyms")
-		for _, entry := range []struct {
-			desc    string
-			uid     string
-			symFile string
-			want    string
-		}{
-			{desc: "Options.SymFile set", uid: "ebpfmgrtestsymfile", symFile: tempSymFile, want: tempSymFile},
-			{desc: "Options.SymFile unset", uid: "ebpfmgrtestdefaultsymfile", want: defaultSymFile},
-		} {
-			t.Run(entry.desc, func(t *testing.T) {
-				m := newKprobeTestManager(t, symbol)
-				m.options.SymFile = entry.symFile
-				p := &Probe{ProbeIdentificationPair: ProbeIdentificationPair{UID: entry.uid, EBPFFuncName: kprobeTestFunc}, HookFuncName: symbol}
-				if err := m.AddHook("", p); err != nil {
-					t.Fatal(err)
-				}
-				if p.symFile != entry.want {
-					t.Errorf("probe symFile %q, want %q", p.symFile, entry.want)
-				}
-				if err := m.DetachHook(p.ProbeIdentificationPair); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
-	})
 }
 
 // requireUniqueModuleSymbol skips the test unless the kernel symbol file lists exactly one symbol called name, in
@@ -271,11 +271,12 @@ func TestKprobeModuleRetryKernel(t *testing.T) {
 	requireKprobes(t)
 	requireUniqueModuleSymbol(t, retryTestSymbol, "nf_conntrack")
 	pid := strconv.Itoa(Getpid())
+	uidSuffix := kprobeTestUIDSuffix()
 
 	t.Run("control on 5.10", func(t *testing.T) {
 		qualifiedCalls := forceBareNameAddrNotAvail(t)
 		setKernelVersionCode(t, kv(5, 10, 0))
-		uid := "ebpfmgrretrycontrol"
+		uid := "ebpfmgrretrycontrol" + uidSuffix
 		m := newKprobeTestManager(t, retryTestSymbol)
 		p := &Probe{ProbeIdentificationPair: ProbeIdentificationPair{UID: uid, EBPFFuncName: kprobeTestFunc}, HookFuncName: retryTestSymbol}
 
@@ -301,32 +302,36 @@ func TestKprobeModuleRetryKernel(t *testing.T) {
 	tests := []struct {
 		name string
 		uid  string
-		// wantCalls is the log of the attach calls on the qualified target
+		// wantCalls is the log of the attach calls on the qualified target, unless pmuRejectsQualified
 		wantCalls []string
-		// wantEventLine is the kprobe_events line while the probe is attached, empty if the probe must attach
-		// through the PMU, with no kprobe_events line
-		wantEventLine string
-		probe         *Probe
+		// wantEventPrefix is the prefix of the kprobe_events line while the probe is attached, before
+		// retryTestSymbol, empty if the probe must attach through the PMU, with no kprobe_events line
+		wantEventPrefix string
+		// pmuRejectsQualified accepts either a PMU retry, with the calls ["pmu"] and no kprobe_events line, or a retry
+		// that falls back to kprobe_events, with the calls ["pmu" "tracefs"] and a "p:kprobes/p_" line: Linux 5.4.285
+		// to 5.4.287 reject a module:symbol target through the kprobe PMU
+		pmuRejectsQualified bool
+		probe               *Probe
 	}{
 		{
-			name:      "default PMU retry",
-			uid:       "ebpfmgrretrypmu",
-			wantCalls: []string{"pmu"},
-			probe:     &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}},
+			name:                "default PMU retry",
+			uid:                 "ebpfmgrretrypmu",
+			pmuRejectsQualified: true,
+			probe:               &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}},
 		},
 		{
-			name:          "AttachKprobeWithKprobeEvents retry",
-			uid:           "ebpfmgrretryevents",
-			wantCalls:     []string{"tracefs"},
-			wantEventLine: "p:kprobes/p_" + retryTestSymbol + "_ebpfmgrretryevents_" + pid + " " + retryTestQualified,
-			probe:         &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}, KprobeAttachMethod: AttachKprobeWithKprobeEvents},
+			name:            "AttachKprobeWithKprobeEvents retry",
+			uid:             "ebpfmgrretryevents",
+			wantCalls:       []string{"tracefs"},
+			wantEventPrefix: "p:kprobes/p_",
+			probe:           &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}, KprobeAttachMethod: AttachKprobeWithKprobeEvents},
 		},
 		{
-			name:          "kretprobe with KProbeMaxActive retry",
-			uid:           "ebpfmgrretrymaxactive",
-			wantCalls:     []string{"tracefs"},
-			wantEventLine: "r16:kprobes/r_" + retryTestSymbol + "_ebpfmgrretrymaxactive_" + pid + " " + retryTestQualified,
-			probe:         &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kretprobeTestFunc}, KProbeMaxActive: 16},
+			name:            "kretprobe with KProbeMaxActive retry",
+			uid:             "ebpfmgrretrymaxactive",
+			wantCalls:       []string{"tracefs"},
+			wantEventPrefix: "r16:kprobes/r_",
+			probe:           &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kretprobeTestFunc}, KProbeMaxActive: 16},
 		},
 	}
 	for _, tt := range tests {
@@ -334,8 +339,9 @@ func TestKprobeModuleRetryKernel(t *testing.T) {
 			qualifiedCalls := forceBareNameAddrNotAvail(t)
 			setKernelVersionCode(t, kv(5, 4, 255))
 			m := newKprobeTestManager(t, retryTestSymbol)
+			uid := tt.uid + uidSuffix
 			p := tt.probe
-			p.UID = tt.uid
+			p.UID = uid
 			p.HookFuncName = retryTestSymbol
 			if err := m.AddHook("", p); err != nil {
 				t.Fatal(err)
@@ -344,22 +350,34 @@ func TestKprobeModuleRetryKernel(t *testing.T) {
 			if !p.IsRunning() {
 				t.Fatalf("probe %s isn't running: %v", p.ProbeIdentificationPair, p.GetLastError())
 			}
-			if !slices.Equal(*qualifiedCalls, tt.wantCalls) {
-				t.Errorf("got attach calls on the qualified target %q, want %q", *qualifiedCalls, tt.wantCalls)
+			wantEventPrefix := tt.wantEventPrefix
+			switch {
+			case !tt.pmuRejectsQualified:
+				if !slices.Equal(*qualifiedCalls, tt.wantCalls) {
+					t.Errorf("got attach calls on the qualified target %q, want %q", *qualifiedCalls, tt.wantCalls)
+				}
+			case slices.Equal(*qualifiedCalls, []string{"pmu"}):
+				t.Logf("the retry attached %s through the PMU", retryTestQualified)
+			case slices.Equal(*qualifiedCalls, []string{"pmu", "tracefs"}):
+				t.Logf("the PMU rejected %s, the retry fell back to kprobe_events", retryTestQualified)
+				wantEventPrefix = "p:kprobes/p_"
+			default:
+				t.Errorf("got attach calls on the qualified target %q, want [\"pmu\"] or [\"pmu\" \"tracefs\"]", *qualifiedCalls)
 			}
 
-			lines := kprobeEventsWithUID(t, tt.uid)
+			lines := kprobeEventsWithUID(t, uid)
+			wantEventLine := wantEventPrefix + retryTestSymbol + "_" + uid + "_" + pid + " " + retryTestQualified
 			switch {
-			case tt.wantEventLine == "" && len(lines) != 0:
+			case wantEventPrefix == "" && len(lines) != 0:
 				t.Errorf("a PMU kprobe shouldn't have kprobe_events lines, got %q", lines)
-			case tt.wantEventLine != "" && (len(lines) != 1 || lines[0] != tt.wantEventLine):
-				t.Errorf("got kprobe_events lines %q, want %q", lines, tt.wantEventLine)
+			case wantEventPrefix != "" && (len(lines) != 1 || lines[0] != wantEventLine):
+				t.Errorf("got kprobe_events lines %q, want %q", lines, wantEventLine)
 			}
 
 			if err := m.DetachHook(p.ProbeIdentificationPair); err != nil {
 				t.Fatal(err)
 			}
-			if lines = kprobeEventsWithUID(t, tt.uid); len(lines) != 0 {
+			if lines = kprobeEventsWithUID(t, uid); len(lines) != 0 {
 				t.Errorf("kprobe_events lines left after DetachHook: %q", lines)
 			}
 		})
