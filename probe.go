@@ -683,7 +683,7 @@ func (p *Probe) detach() error {
 		err = errors.Join(err, p.detachTCCLS())
 	default:
 		if p.progLink != nil {
-			err = errors.Join(err, p.progLink.Close())
+			err = errors.Join(err, closeProgLink(p.progLink))
 		}
 	}
 	return err

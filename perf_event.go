@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
 
@@ -72,20 +73,43 @@ func (p *perfEventProgLink) Close() error {
 
 type perfEventLink struct {
 	fd *fd
+	// bpfLink is set when the program was attached with BPF_LINK_CREATE
+	// (bpf_perf_link) instead of PERF_EVENT_IOC_SET_BPF.
+	bpfLink *link.RawLink
 }
 
 func newPerfEventLink(fd *fd) *perfEventLink {
-	pe := &perfEventLink{fd}
+	pe := &perfEventLink{fd: fd}
 	runtime.SetFinalizer(pe, (*perfEventLink).Close)
 	return pe
 }
 
 func (pe *perfEventLink) Close() error {
 	runtime.SetFinalizer(pe, nil)
+	if pe.bpfLink != nil {
+		l := pe.bpfLink
+		pe.bpfLink = nil
+		return errors.Join(closeBPFLink(l), pe.fd.Close())
+	}
 	return pe.fd.Close()
 }
 
 func attachPerfEvent(pe *perfEventLink, prog *ebpf.Program) error {
+	if usePerfLink() {
+		raw, err := link.AttachRawLink(link.RawLinkOptions{
+			Target:  int(pe.fd.raw),
+			Program: prog,
+			Attach:  ebpf.AttachPerfEvent,
+		})
+		if err == nil {
+			pe.bpfLink = raw
+			if err := ioctlPerfEventEnable(pe.fd); err != nil {
+				return fmt.Errorf("enable perf event: %w", err)
+			}
+			return nil
+		}
+		perfLinkUnsupported(err)
+	}
 	if err := ioctlPerfEventSetBPF(pe.fd, prog.FD()); err != nil {
 		return fmt.Errorf("set perf event bpf: %w", err)
 	}
