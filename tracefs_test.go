@@ -49,3 +49,50 @@ func TestGenerateEventName(t *testing.T) {
 		t.Errorf("Test should failed as event name length is too big for the kernel and free space for function Name is < %d", minFunctionNameLen)
 	}
 }
+
+func TestTraceFSEventCommand(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      traceFsEventArgs
+		eventName string
+		want      string
+	}{
+		{
+			name:      "kprobe",
+			args:      traceFsEventArgs{Type: kprobe, Symbol: "do_sys_open"},
+			eventName: "p_do_sys_open_ebpfmgrtest_1234",
+			want:      "p:p_do_sys_open_ebpfmgrtest_1234 do_sys_open\n",
+		},
+		{
+			name:      "kretprobe with MaxActive",
+			args:      traceFsEventArgs{Type: kprobe, ReturnProbe: true, Symbol: "do_sys_open", MaxActive: 16},
+			eventName: "r_do_sys_open_ebpfmgrtest_1234",
+			want:      "r16:r_do_sys_open_ebpfmgrtest_1234 do_sys_open\n",
+		},
+		{
+			name:      "kprobe with Offset",
+			args:      traceFsEventArgs{Type: kprobe, Symbol: "do_sys_open", Offset: 0x10},
+			eventName: "p_do_sys_open_ebpfmgrtest_1234",
+			want:      "p:p_do_sys_open_ebpfmgrtest_1234 do_sys_open+0x10\n",
+		},
+		{
+			name:      "uprobe",
+			args:      traceFsEventArgs{Type: uprobe, Symbol: "main", Path: "/bin/true", Offset: 0x1234},
+			eventName: "p_main_ebpfmgrtest_1234",
+			want:      "p:p_main_ebpfmgrtest_1234 /bin/true:0x1234\n",
+		},
+		{
+			name:      "kprobe with Target",
+			args:      traceFsEventArgs{Type: kprobe, Symbol: "__nf_conntrack_hash_insert", Target: "nf_conntrack:__nf_conntrack_hash_insert"},
+			eventName: "p___nf_conntrack_hash_insert_ebpfmgrtest_1234",
+			want:      "p:p___nf_conntrack_hash_insert_ebpfmgrtest_1234 nf_conntrack:__nf_conntrack_hash_insert\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := traceFSEventCommand(tt.args, tt.eventName); got != tt.want {
+				t.Errorf("traceFSEventCommand() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

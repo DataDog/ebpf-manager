@@ -208,6 +208,9 @@ type traceFsEventArgs struct {
 	Type         probeType
 	ReturnProbe  bool
 	Symbol, Path string
+	// Target, when set, is the symbol written to kprobe_events instead of Symbol.
+	// Symbol is still used to name the event.
+	Target       string
 	Offset       uint64
 	UID          string
 	MaxActive    int
@@ -225,22 +228,16 @@ func tracefsPrefix(ret bool) string {
 // preventing some issues with concurrent access to it, that can cause some kernel crashes.
 var TraceFSLock sync.Mutex
 
-func registerTraceFSEvent(args traceFsEventArgs) (int, string, error) {
+// traceFSEventCommand returns the line written to the [k|u]probe_events file to register the event eventName.
+func traceFSEventCommand(args traceFsEventArgs, eventName string) string {
 	prefix := tracefsPrefix(args.ReturnProbe)
-	eventName, err := generateEventName(prefix, args.Symbol, args.UID, args.AttachingPID)
-	if err != nil {
-		return -1, "", err
-	}
-
-	f, err := tracefs.OpenFile(args.Type.eventsFilename(), os.O_APPEND|os.O_WRONLY, 0666)
-	if err != nil {
-		return -1, "", fmt.Errorf("cannot open %s: %w", args.Type.eventsFilename(), err)
-	}
-	defer f.Close()
 	// precompute strings of unknown length
 	maxActiveStr := strconv.Itoa(args.MaxActive)
 	offsetStr := fmt.Sprintf("%#x", args.Offset)
 	token := args.Symbol
+	if args.Target != "" {
+		token = args.Target
+	}
 	if args.Type == uprobe {
 		token = args.Path
 	}
@@ -267,7 +264,22 @@ func registerTraceFSEvent(args traceFsEventArgs) (int, string, error) {
 		sb.WriteString(offsetStr)
 	}
 	sb.WriteRune('\n')
-	cmd := sb.String()
+	return sb.String()
+}
+
+func registerTraceFSEvent(args traceFsEventArgs) (int, string, error) {
+	prefix := tracefsPrefix(args.ReturnProbe)
+	eventName, err := generateEventName(prefix, args.Symbol, args.UID, args.AttachingPID)
+	if err != nil {
+		return -1, "", err
+	}
+
+	f, err := tracefs.OpenFile(args.Type.eventsFilename(), os.O_APPEND|os.O_WRONLY, 0666)
+	if err != nil {
+		return -1, "", fmt.Errorf("cannot open %s: %w", args.Type.eventsFilename(), err)
+	}
+	defer f.Close()
+	cmd := traceFSEventCommand(args, eventName)
 
 	// because of https://lore.kernel.org/all/20221121081103.3070449-1-zhengyejian1@huawei.com/T/
 	// we take a lock to prevent parallel writes to the trace events file
