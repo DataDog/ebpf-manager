@@ -43,45 +43,57 @@ func (p *Probe) attachKprobe() error {
 	return nil
 }
 
-// openKprobeLink opens the perf event of the kprobe on HookFuncName, and retries once on module:HookFuncName on 5.4.y
-// kernels. Errors wrap the error of the first attempt only.
+// openKprobeLink opens the perf event of the kprobe on HookFuncName, and retries once on the target of
+// moduleRetryTarget. Errors wrap the error of the first attempt only.
 func (p *Probe) openKprobeLink() (*tracefsLink, error) {
-	tl, err := p.attachKprobeTarget(p.HookFuncName, false)
+	tl, err := p.attachKprobeTarget(p.HookFuncName)
 	if err == nil {
 		return tl, nil
 	}
 
-	if !shouldRetryAsModuleSymbol(err, p.HookFuncName) {
+	target, targetErr := p.moduleRetryTarget(err)
+	if targetErr != nil {
+		return nil, fmt.Errorf("%w (%v)", err, targetErr)
+	}
+	if target == "" {
 		return nil, err
 	}
-	versionCode, versionErr := features.LinuxVersionCode()
-	if versionErr != nil {
-		return nil, fmt.Errorf("%w (kernel version: %v)", err, versionErr)
-	}
-	if !isLinux54(versionCode) {
-		return nil, err
-	}
-	module, findErr := findModuleOfSymbol(p.HookFuncName, p.symFile)
-	if findErr != nil {
-		return nil, fmt.Errorf("%w (find module of %s: %v)", err, p.HookFuncName, findErr)
-	}
-	if module == "" {
-		return nil, err
-	}
-
-	qualified := module + ":" + p.HookFuncName
-	tl, retryErr := p.attachKprobeTarget(qualified, true)
+	tl, retryErr := p.attachKprobeTarget(target)
 	if retryErr != nil {
-		return nil, fmt.Errorf("%w (retry as %s: %v)", err, qualified, retryErr)
+		return nil, fmt.Errorf("%w (retry as %s: %v)", err, target, retryErr)
 	}
 	return tl, nil
 }
 
-// attachKprobeTarget opens the perf event of the kprobe on target, through the PMU or kprobe_events. retry is set for
-// the module retry of openKprobeLink.
-func (p *Probe) attachKprobeTarget(target string, retry bool) (*tracefsLink, error) {
+// moduleRetryTarget returns module:HookFuncName, never HookFuncName itself, if the kprobe on HookFuncName, that failed
+// with attachErr, should be retried there: on 5.4.y kernels, if the symbol file lists exactly one HookFuncName, in a
+// module. Otherwise it returns "".
+func (p *Probe) moduleRetryTarget(attachErr error) (string, error) {
+	if !shouldRetryAsModuleSymbol(attachErr, p.HookFuncName) {
+		return "", nil
+	}
+	versionCode, err := features.LinuxVersionCode()
+	if err != nil {
+		return "", fmt.Errorf("kernel version: %w", err)
+	}
+	if !isLinux54(versionCode) {
+		return "", nil
+	}
+	module, err := findModuleOfSymbol(p.HookFuncName, p.symFile)
+	if err != nil {
+		return "", fmt.Errorf("find module of %s: %w", p.HookFuncName, err)
+	}
+	if module == "" {
+		return "", nil
+	}
+	return module + ":" + p.HookFuncName, nil
+}
+
+// attachKprobeTarget opens the perf event of the kprobe on target, through the PMU or kprobe_events. target is either
+// HookFuncName or its module retry target.
+func (p *Probe) attachKprobeTarget(target string) (*tracefsLink, error) {
 	var eventsFunc attachFunc = func() (*tracefsLink, error) {
-		return p.attachWithKprobeEvents(target, retry)
+		return p.attachWithKprobeEvents(target)
 	}
 	var pmuFunc attachFunc = func() (*tracefsLink, error) {
 		pfd, err := perfEventOpenPMU(target, 0, -1, kprobe, p.isReturnProbe, 0)
@@ -102,9 +114,9 @@ func (p *Probe) attachKprobeTarget(target string, retry bool) (*tracefsLink, err
 	var startErr, fallbackErr error
 	var tl *tracefsLink
 	if tl, startErr = startFunc(); startErr != nil {
-		// on an actual PMU error, fall back to tracefs events only on the module retry: some 5.4 kernels
+		// on an actual PMU error, fall back to tracefs events only on the module retry target: some 5.4 kernels
 		// (5.4.285-5.4.287) accept module:symbol through tracefs but reject it through the PMU
-		if pmuFirst && !retry && !errors.Is(startErr, ErrNotSupported) {
+		if pmuFirst && target == p.HookFuncName && !errors.Is(startErr, ErrNotSupported) {
 			return nil, startErr
 		}
 
@@ -139,9 +151,10 @@ func (p *Probe) PerfEventFD() (uint32, error) {
 }
 
 // attachWithKprobeEvents attaches the kprobe on target using the kprobes_events ABI. The event is named after
-// HookFuncName. The module retry doesn't use kprobeHookPointNotExist, which is about HookFuncName.
-func (p *Probe) attachWithKprobeEvents(target string, retry bool) (*tracefsLink, error) {
-	if !retry && p.kprobeHookPointNotExist {
+// HookFuncName. kprobeHookPointNotExist is about HookFuncName, so a module retry target doesn't use it.
+func (p *Probe) attachWithKprobeEvents(target string) (*tracefsLink, error) {
+	moduleRetry := target != p.HookFuncName
+	if !moduleRetry && p.kprobeHookPointNotExist {
 		return nil, ErrKProbeHookPointNotExist
 	}
 
@@ -162,7 +175,7 @@ func (p *Probe) attachWithKprobeEvents(target string, retry bool) (*tracefsLink,
 		// The probe might have been loaded under a kernel generated event name. Clean up just in case.
 		// The kernel replaces the characters of a module:symbol target that aren't allowed in event names.
 		generatedFuncName := target
-		if retry {
+		if moduleRetry {
 			generatedFuncName = safeEventRegexp.ReplaceAllString(target, "_")
 		}
 		_ = unregisterTraceFSEvent(kprobe.eventsFilename(), getKernelGeneratedEventName(p.prefix(), generatedFuncName))
@@ -172,7 +185,7 @@ func (p *Probe) attachWithKprobeEvents(target string, retry bool) (*tracefsLink,
 	}
 
 	if err != nil {
-		if !retry && errors.Is(err, os.ErrNotExist) {
+		if !moduleRetry && errors.Is(err, os.ErrNotExist) {
 			p.kprobeHookPointNotExist = true
 		}
 		return nil, fmt.Errorf("couldn't enable kprobe %s: %w", p.ProbeIdentificationPair, err)
