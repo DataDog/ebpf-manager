@@ -2,6 +2,7 @@ package manager
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -92,6 +93,44 @@ func TestTraceFSEventCommand(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := traceFSEventCommand(tt.args, tt.eventName); got != tt.want {
 				t.Errorf("traceFSEventCommand() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseFilterFunctionModules(t *testing.T) {
+	const functions = `do_sys_open
+__nf_conntrack_hash_insert [nf_conntrack]
+__nf_conntrack_hash_insert.isra.0 [nf_conntrack]
+nf_nat_packet	[nf_nat]
+twice_in_modules [mod_a]
+twice_in_modules [mod_b]
+in_vmlinux_and_module
+in_vmlinux_and_module [mod_a]
+in_module_and_vmlinux [mod_a]
+in_module_and_vmlinux
+`
+	entries := []struct {
+		name     string
+		expected string
+	}{
+		{"do_sys_open", ""},
+		{"__nf_conntrack_hash_insert", "nf_conntrack"},
+		{"nf_nat_packet", "nf_nat"},
+		{"twice_in_modules", ""},
+		{"in_vmlinux_and_module", ""},
+		{"in_module_and_vmlinux", ""},
+		{"absent", ""},
+	}
+
+	modules, err := parseFilterFunctionModules(strings.NewReader(functions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		t.Run(entry.name, func(t *testing.T) {
+			if res := modules[entry.name]; res != entry.expected {
+				t.Errorf("expected %q, got %q", entry.expected, res)
 			}
 		})
 	}

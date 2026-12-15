@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,7 +13,6 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/rlimit"
-	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/ebpf-manager/tracefs"
 )
@@ -60,7 +58,7 @@ func requireKprobes(t *testing.T) {
 }
 
 // newKprobeTestManager returns a running manager with a kprobe and a kretprobe program on symbol
-func newKprobeTestManager(t *testing.T, symbol, symFile string) *Manager {
+func newKprobeTestManager(t *testing.T, symbol string) *Manager {
 	t.Helper()
 	spec := &ebpf.CollectionSpec{Programs: map[string]*ebpf.ProgramSpec{
 		kprobeTestFunc:    kprobeTestProgramSpec(kprobeTestFunc, "kprobe/"+symbol),
@@ -74,7 +72,7 @@ func newKprobeTestManager(t *testing.T, symbol, symFile string) *Manager {
 		collectionSpec:     spec,
 		collection:         coll,
 		netlinkSocketCache: newNetlinkSocketCache(),
-		options:            Options{KeepUnmappedProgramSpecs: true, SymFile: symFile},
+		options:            Options{KeepUnmappedProgramSpecs: true},
 		state:              running,
 	}
 	t.Cleanup(func() { _ = m.Stop(CleanAll) })
@@ -108,11 +106,11 @@ func kprobeEventsWithUID(t *testing.T, uid string) []string {
 	return lines
 }
 
-// attachTestKprobe adds p, with the UID uid, on symbol to a new running manager whose Options.SymFile is symFile,
-// detaches it, checks that no kprobe_events line is left, and returns the kprobe_events lines of p while it was attached
-func attachTestKprobe(t *testing.T, symbol, symFile, uid string, p *Probe) []string {
+// attachTestKprobe adds p, with the UID uid, on symbol to a new running manager, detaches it, checks that no
+// kprobe_events line is left, and returns the kprobe_events lines of p while it was attached
+func attachTestKprobe(t *testing.T, symbol, uid string, p *Probe) []string {
 	t.Helper()
-	m := newKprobeTestManager(t, symbol, symFile)
+	m := newKprobeTestManager(t, symbol)
 	p.UID = uid
 	p.HookFuncName = symbol
 	if err := m.AddHook("", p); err != nil {
@@ -170,7 +168,7 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			lines := attachTestKprobe(t, symbol, "", tt.uid+uidSuffix, tt.probe)
+			lines := attachTestKprobe(t, symbol, tt.uid+uidSuffix, tt.probe)
 			switch {
 			case tt.wantEventPrefix == "" && len(lines) != 0:
 				t.Errorf("a PMU kprobe shouldn't have kprobe_events lines, got %q", lines)
@@ -179,44 +177,33 @@ func TestKprobeAttachBuiltin(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("Options.SymFile sets the probe symbol file", func(t *testing.T) {
-		custom := filepath.Join(t.TempDir(), "kallsyms")
-		for symFile, want := range map[string]string{"": defaultSymFile, custom: custom} {
-			p := &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}}
-			attachTestKprobe(t, symbol, symFile, "ebpfmgrtestsymfile"+uidSuffix, p)
-			if p.symFile != want {
-				t.Errorf("Options.SymFile %q: probe symFile %q, want %q", symFile, p.symFile, want)
-			}
-		}
-	})
 }
 
-// requireUniqueModuleSymbol checks, without findUniqueModuleSymbol, that the kernel symbol file lists exactly one
-// symbol called name, in module. Otherwise it fails the test if affected, as the module retry then needs that symbol,
-// else it skips the test.
-func requireUniqueModuleSymbol(t *testing.T, name, module string, affected bool) {
+// requireUniqueModuleFunction checks, without parseFilterFunctionModules, that available_filter_functions lists name
+// exactly once, in module. Otherwise it fails the test on a 5.4.y kernel, which needs that line to attach as
+// module:name, else it skips the test.
+func requireUniqueModuleFunction(t *testing.T, name, module string, linux54 bool) {
 	t.Helper()
-	content, err := os.ReadFile(defaultSymFile)
+	content, err := tracefs.ReadFile("available_filter_functions")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var count, inModule int
 	for _, line := range strings.Split(string(content), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 3 || fields[2] != name {
+		if len(fields) == 0 || fields[0] != name {
 			continue
 		}
 		count++
-		if len(fields) >= 4 && fields[3] == "["+module+"]" {
+		if len(fields) >= 2 && fields[1] == "["+module+"]" {
 			inModule++
 		}
 	}
 	if count == 1 && inModule == 1 {
 		return
 	}
-	msg := fmt.Sprintf("%s lists %d %s, %d in [%s], want exactly one, in [%s]", defaultSymFile, count, name, inModule, module, module)
-	if affected {
+	msg := fmt.Sprintf("available_filter_functions lists %d %s, %d in [%s], want exactly one, in [%s]", count, name, inModule, module, module)
+	if linux54 {
 		t.Fatal(msg)
 	}
 	t.Skip(msg + " (is " + module + " loaded?)")
@@ -227,32 +214,21 @@ const (
 	moduleKprobeTestModule = "nf_conntrack"
 )
 
-// rejectsBareModuleSymbol reports whether the kernel rejects a kprobe on the module symbol name given by its bare name
-// with EADDRNOTAVAIL (see shouldRetryAsModuleSymbol).
-func rejectsBareModuleSymbol(name string) bool {
-	pfd, err := perfEventOpenPMU(name, 0, -1, kprobe, false, 0)
-	if err == nil {
-		_ = pfd.Close()
-	}
-	return errors.Is(err, unix.EADDRNOTAVAIL)
-}
-
-// TestKprobeModuleRetryKernel attaches kprobes on the nf_conntrack module symbol __nf_conntrack_hash_insert by its
-// bare name. On kernels that reject the bare name, only the module:symbol retry can attach them.
-func TestKprobeModuleRetryKernel(t *testing.T) {
+// TestKprobeModuleSymbolKernel attaches kprobes on the nf_conntrack module function __nf_conntrack_hash_insert. On
+// 5.4.y kernels, they must attach to nf_conntrack:__nf_conntrack_hash_insert.
+func TestKprobeModuleSymbolKernel(t *testing.T) {
 	requireKprobes(t)
 	versionCode, err := features.LinuxVersionCode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// the kprobe_events target is qualified only if the retry runs: on a 5.4.y kernel that rejects the bare name
-	affected := isLinux54(versionCode) && rejectsBareModuleSymbol(moduleKprobeTestSymbol)
-	requireUniqueModuleSymbol(t, moduleKprobeTestSymbol, moduleKprobeTestModule, affected)
-	wantTarget := moduleKprobeTestSymbol
-	if affected {
-		wantTarget = moduleKprobeTestModule + ":" + moduleKprobeTestSymbol
+	linux54 := isLinux54(versionCode)
+	requireUniqueModuleFunction(t, moduleKprobeTestSymbol, moduleKprobeTestModule, linux54)
+	wantModule, wantTarget := "", moduleKprobeTestSymbol
+	if linux54 {
+		wantModule, wantTarget = moduleKprobeTestModule, moduleKprobeTestModule+":"+moduleKprobeTestSymbol
 	}
-	t.Logf("kernel version code %#x, rejects the bare name: %v, kprobe_events target %s", versionCode, affected, wantTarget)
+	t.Logf("kernel version code %#x, kprobe target %s", versionCode, wantTarget)
 	pid := strconv.Itoa(Getpid())
 	uidSuffix := kprobeTestUIDSuffix()
 
@@ -268,20 +244,20 @@ func TestKprobeModuleRetryKernel(t *testing.T) {
 	}{
 		{
 			name:            "default PMU",
-			uid:             "ebpfmgrretrypmu",
+			uid:             "ebpfmgrmodpmu",
 			wantEventPrefix: "p:kprobes/p_",
 			allowPMU:        true,
 			probe:           &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}},
 		},
 		{
 			name:            "AttachKprobeWithKprobeEvents",
-			uid:             "ebpfmgrretryevents",
+			uid:             "ebpfmgrmodevents",
 			wantEventPrefix: "p:kprobes/p_",
 			probe:           &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kprobeTestFunc}, KprobeAttachMethod: AttachKprobeWithKprobeEvents},
 		},
 		{
 			name:            "kretprobe with KProbeMaxActive",
-			uid:             "ebpfmgrretrymaxactive",
+			uid:             "ebpfmgrmodmaxactive",
 			wantEventPrefix: "r16:kprobes/r_",
 			probe:           &Probe{ProbeIdentificationPair: ProbeIdentificationPair{EBPFFuncName: kretprobeTestFunc}, KProbeMaxActive: 16},
 		},
@@ -289,7 +265,10 @@ func TestKprobeModuleRetryKernel(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			uid := tt.uid + uidSuffix
-			lines := attachTestKprobe(t, moduleKprobeTestSymbol, "", uid, tt.probe)
+			lines := attachTestKprobe(t, moduleKprobeTestSymbol, uid, tt.probe)
+			if tt.probe.kprobeModule != wantModule {
+				t.Errorf("kprobeModule %q, want %q", tt.probe.kprobeModule, wantModule)
+			}
 			if tt.allowPMU && len(lines) == 0 {
 				return
 			}

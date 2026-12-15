@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
@@ -159,9 +160,7 @@ func FindFilterFunction(funcName string) (string, error) {
 
 	var potentialMatches []string
 	for funcs.Scan() {
-		name := funcs.Bytes()
-		name, _, _ = bytes.Cut(name, []byte(" "))
-		name, _, _ = bytes.Cut(name, []byte("\t"))
+		name, _ := splitFilterFunction(funcs.Bytes())
 
 		if string(name) == funcName {
 			return funcName, nil
@@ -178,6 +177,53 @@ func FindFilterFunction(funcName string) (string, error) {
 		return potentialMatches[0], nil
 	}
 	return "", nil
+}
+
+// splitFilterFunction splits a line of available_filter_functions, "name" or "name [module]", into name and module
+func splitFilterFunction(line []byte) (name, module []byte) {
+	i := bytes.IndexAny(line, " \t")
+	if i < 0 {
+		return line, nil
+	}
+	name, rest := line[:i], bytes.TrimSpace(line[i:])
+	if len(rest) > 2 && rest[0] == '[' && rest[len(rest)-1] == ']' {
+		module = rest[1 : len(rest)-1]
+	}
+	return name, module
+}
+
+// readFilterFunctionModules returns parseFilterFunctionModules of available_filter_functions, or nil if it can't be read
+func readFilterFunctionModules() map[string]string {
+	funcsReader, err := tracefs.Open("available_filter_functions")
+	if err != nil {
+		return nil
+	}
+	defer funcsReader.Close()
+
+	modules, err := parseFilterFunctionModules(funcsReader)
+	if err != nil {
+		return nil
+	}
+	return modules
+}
+
+// parseFilterFunctionModules maps each function name of r, in available_filter_functions format, to its module if r
+// lists the name exactly once, in a module. Otherwise the name maps to an empty module.
+func parseFilterFunctionModules(r io.Reader) (map[string]string, error) {
+	modules := make(map[string]string)
+	funcs := bufio.NewScanner(r)
+	for funcs.Scan() {
+		name, module := splitFilterFunction(funcs.Bytes())
+		if len(name) == 0 {
+			continue
+		}
+		if _, ok := modules[string(name)]; ok {
+			modules[string(name)] = ""
+		} else {
+			modules[string(name)] = string(module)
+		}
+	}
+	return modules, funcs.Err()
 }
 
 var safeEventRegexp = regexp.MustCompile("[^a-zA-Z0-9]")
