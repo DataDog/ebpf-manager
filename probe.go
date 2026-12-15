@@ -55,6 +55,8 @@ type Probe struct {
 	progLink                io.Closer
 	bypassIndex             uint32
 	bypassMap               *Map
+	// kprobeModule is the module of HookFuncName if the kprobe attaches to module:HookFuncName (see findKprobeModule)
+	kprobeModule string
 
 	// lastError - stores the last error that the probe encountered, it is used to surface a more useful error message
 	// when one of the validators (see Options.ActivatedProbes) fails.
@@ -435,6 +437,9 @@ func (p *Probe) internalInit(manager *Manager) error {
 	if len(p.HookFuncName) == 0 {
 		// default back to the AttachTo field in Program, as parsed by Cilium
 		p.HookFuncName = p.programSpec.AttachTo
+	}
+	if p.programSpec.Type == ebpf.Kprobe && p.kprobeType == kprobe {
+		p.kprobeModule = manager.findKprobeModule(p.HookFuncName)
 	}
 
 	// resolve netns ID from netns handle

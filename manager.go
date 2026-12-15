@@ -143,6 +143,9 @@ type Manager struct {
 	stateLock          sync.RWMutex
 	bypassIndexes      map[string]uint32
 	maxBypassIndex     uint32
+	// filterFunctionModules is set while Init or UpdateActivatedProbes initializes probes, to read
+	// available_filter_functions once for all of them (see findKprobeModule)
+	filterFunctionModules func() map[string]string
 
 	// Probes - List of probes handled by the manager
 	Probes []*Probe
@@ -1588,6 +1591,7 @@ func (m *Manager) UpdateActivatedProbes(selectors []ProbesSelector) error {
 		}
 	}
 
+	m.filterFunctionModules = sync.OnceValue(readFilterFunctionModules)
 	for id := range nextProbes {
 		var probe *Probe
 		if currentProbe, alreadyPresent := currentProbes[id]; alreadyPresent {
@@ -1597,6 +1601,7 @@ func (m *Manager) UpdateActivatedProbes(selectors []ProbesSelector) error {
 			var found bool
 			probe, found = m.getProbe(id)
 			if !found {
+				m.filterFunctionModules = nil
 				m.stateLock.Unlock()
 				return fmt.Errorf("couldn't find program %s: %w", id, ErrUnknownSectionOrFuncName)
 			}
@@ -1609,6 +1614,7 @@ func (m *Manager) UpdateActivatedProbes(selectors []ProbesSelector) error {
 			_ = probe.Attach()
 		}
 	}
+	m.filterFunctionModules = nil
 
 	for _, probe := range currentProbes {
 		if err := probe.Detach(); err != nil {
@@ -1702,6 +1708,8 @@ func (m *Manager) loadCollection() error {
 	}
 
 	// Initialize Probes
+	m.filterFunctionModules = sync.OnceValue(readFilterFunctionModules)
+	defer func() { m.filterFunctionModules = nil }()
 	for _, probe := range m.Probes {
 		// Find program
 		if err := probe.init(m); err != nil {

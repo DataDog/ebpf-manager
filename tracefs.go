@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
@@ -159,9 +160,7 @@ func FindFilterFunction(funcName string) (string, error) {
 
 	var potentialMatches []string
 	for funcs.Scan() {
-		name := funcs.Bytes()
-		name, _, _ = bytes.Cut(name, []byte(" "))
-		name, _, _ = bytes.Cut(name, []byte("\t"))
+		name, _ := splitFilterFunction(funcs.Bytes())
 
 		if string(name) == funcName {
 			return funcName, nil
@@ -178,6 +177,53 @@ func FindFilterFunction(funcName string) (string, error) {
 		return potentialMatches[0], nil
 	}
 	return "", nil
+}
+
+// splitFilterFunction splits a line of available_filter_functions, "name" or "name [module]", into name and module
+func splitFilterFunction(line []byte) (name, module []byte) {
+	i := bytes.IndexAny(line, " \t")
+	if i < 0 {
+		return line, nil
+	}
+	name, rest := line[:i], bytes.TrimSpace(line[i:])
+	if len(rest) > 2 && rest[0] == '[' && rest[len(rest)-1] == ']' {
+		module = rest[1 : len(rest)-1]
+	}
+	return name, module
+}
+
+// readFilterFunctionModules returns parseFilterFunctionModules of available_filter_functions, or nil if it can't be read
+func readFilterFunctionModules() map[string]string {
+	funcsReader, err := tracefs.Open("available_filter_functions")
+	if err != nil {
+		return nil
+	}
+	defer funcsReader.Close()
+
+	modules, err := parseFilterFunctionModules(funcsReader)
+	if err != nil {
+		return nil
+	}
+	return modules
+}
+
+// parseFilterFunctionModules maps each function name of r, in available_filter_functions format, to its module if r
+// lists the name exactly once, in a module. Otherwise the name maps to an empty module.
+func parseFilterFunctionModules(r io.Reader) (map[string]string, error) {
+	modules := make(map[string]string)
+	funcs := bufio.NewScanner(r)
+	for funcs.Scan() {
+		name, module := splitFilterFunction(funcs.Bytes())
+		if len(name) == 0 {
+			continue
+		}
+		if _, ok := modules[string(name)]; ok {
+			modules[string(name)] = ""
+		} else {
+			modules[string(name)] = string(module)
+		}
+	}
+	return modules, funcs.Err()
 }
 
 var safeEventRegexp = regexp.MustCompile("[^a-zA-Z0-9]")
@@ -208,6 +254,9 @@ type traceFsEventArgs struct {
 	Type         probeType
 	ReturnProbe  bool
 	Symbol, Path string
+	// Target, when set, is the symbol written to kprobe_events instead of Symbol.
+	// Symbol is still used to name the event.
+	Target       string
 	Offset       uint64
 	UID          string
 	MaxActive    int
@@ -225,22 +274,16 @@ func tracefsPrefix(ret bool) string {
 // preventing some issues with concurrent access to it, that can cause some kernel crashes.
 var TraceFSLock sync.Mutex
 
-func registerTraceFSEvent(args traceFsEventArgs) (int, string, error) {
+// traceFSEventCommand returns the line written to the [k|u]probe_events file to register the event eventName.
+func traceFSEventCommand(args traceFsEventArgs, eventName string) string {
 	prefix := tracefsPrefix(args.ReturnProbe)
-	eventName, err := generateEventName(prefix, args.Symbol, args.UID, args.AttachingPID)
-	if err != nil {
-		return -1, "", err
-	}
-
-	f, err := tracefs.OpenFile(args.Type.eventsFilename(), os.O_APPEND|os.O_WRONLY, 0666)
-	if err != nil {
-		return -1, "", fmt.Errorf("cannot open %s: %w", args.Type.eventsFilename(), err)
-	}
-	defer f.Close()
 	// precompute strings of unknown length
 	maxActiveStr := strconv.Itoa(args.MaxActive)
 	offsetStr := fmt.Sprintf("%#x", args.Offset)
 	token := args.Symbol
+	if args.Target != "" {
+		token = args.Target
+	}
 	if args.Type == uprobe {
 		token = args.Path
 	}
@@ -267,7 +310,22 @@ func registerTraceFSEvent(args traceFsEventArgs) (int, string, error) {
 		sb.WriteString(offsetStr)
 	}
 	sb.WriteRune('\n')
-	cmd := sb.String()
+	return sb.String()
+}
+
+func registerTraceFSEvent(args traceFsEventArgs) (int, string, error) {
+	prefix := tracefsPrefix(args.ReturnProbe)
+	eventName, err := generateEventName(prefix, args.Symbol, args.UID, args.AttachingPID)
+	if err != nil {
+		return -1, "", err
+	}
+
+	f, err := tracefs.OpenFile(args.Type.eventsFilename(), os.O_APPEND|os.O_WRONLY, 0666)
+	if err != nil {
+		return -1, "", fmt.Errorf("cannot open %s: %w", args.Type.eventsFilename(), err)
+	}
+	defer f.Close()
+	cmd := traceFSEventCommand(args, eventName)
 
 	// because of https://lore.kernel.org/all/20221121081103.3070449-1-zhengyejian1@huawei.com/T/
 	// we take a lock to prevent parallel writes to the trace events file
